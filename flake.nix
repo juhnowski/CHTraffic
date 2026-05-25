@@ -17,10 +17,10 @@
     {
       devShells.${system}.default = pkgs.mkShell {
         buildInputs = [
-          pkgs.clickhouse
-          pythonEnv
           pkgs.cargo
           pkgs.rustc
+          pkgs.clickhouse
+          pythonEnv
         ];
 
         shellHook = ''
