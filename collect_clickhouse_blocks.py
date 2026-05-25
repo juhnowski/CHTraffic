@@ -1,12 +1,3 @@
-# Этот скрипт создаст 4 разных типа таблиц:
-#   - дубликаты, 
-#   - денормализованные данные, 
-#   - JSON 
-#   - бинарные данные. 
-# Он принудительно заставит ClickHouse: 
-#   - объединить данные в один кусок на диске, 
-#   - остановит СУБД и 
-#   - заберет файлы конкретных колонок.
 import os
 import shutil
 import subprocess
@@ -14,15 +5,17 @@ import time
 import clickhouse_connect
 
 OUTPUT_DIR = "./ch_bench_blocks"
-CH_DATA_DIR = "./ch_data/data/data/default" # Путь к базе 'default' внутри локального ClickHouse
+CH_DATA_DIR = "./ch_data/data/data/default" # Путь к базе 'default'
 
 SCENARIOS = {
     "1_duplicates": {
+        "table": "test_duplicates",
         "query": """
             CREATE TABLE test_duplicates (
                 id UInt64,
                 payload String CODEC(NONE)
-            ) ENGINE = MergeTree() ORDER BY id;
+            ) ENGINE = MergeTree() ORDER BY id
+            SETTINGS min_rows_for_wide_part = 0, min_bytes_for_wide_part = 0;
         """,
         "insert": """
             INSERT INTO test_duplicates (id, payload)
@@ -35,15 +28,17 @@ SCENARIOS = {
                 )
             FROM numbers(200000);
         """,
-        "target_file": "payload.bin" # Проверяем именно файл колонки payload
+        "target_file": "payload.bin"
     },
     "2_denormalized": {
+        "table": "test_denormalized",
         "query": """
             CREATE TABLE test_denormalized (
                 id UInt64,
                 region String CODEC(NONE),
                 manager String CODEC(NONE)
-            ) ENGINE = MergeTree() ORDER BY id;
+            ) ENGINE = MergeTree() ORDER BY id
+            SETTINGS min_rows_for_wide_part = 0, min_bytes_for_wide_part = 0;
         """,
         "insert": """
             INSERT INTO test_denormalized (id, region, manager)
@@ -56,11 +51,13 @@ SCENARIOS = {
         "target_file": "region.bin"
     },
     "3_json": {
+        "table": "test_json",
         "query": """
             CREATE TABLE test_json (
                 id UInt64,
                 metadata String CODEC(NONE)
-            ) ENGINE = MergeTree() ORDER BY id;
+            ) ENGINE = MergeTree() ORDER BY id
+            SETTINGS min_rows_for_wide_part = 0, min_bytes_for_wide_part = 0;
         """,
         "insert": """
             INSERT INTO test_json (id, metadata)
@@ -72,17 +69,19 @@ SCENARIOS = {
         "target_file": "metadata.bin"
     },
     "4_binary_compressed": {
+        "table": "test_binary",
         "query": """
             CREATE TABLE test_binary (
                 id UInt64,
                 file_data String CODEC(NONE)
-            ) ENGINE = MergeTree() ORDER BY id;
+            ) ENGINE = MergeTree() ORDER BY id
+            SETTINGS min_rows_for_wide_part = 0, min_bytes_for_wide_part = 0;
         """,
         "insert": """
             INSERT INTO test_binary (id, file_data)
             SELECT 
                 number,
-                randomString(5000) -- Генерирует псевдослучайный шум высокой энтропии
+                randomString(5000)
             FROM numbers(2000);
         """,
         "target_file": "file_data.bin"
@@ -92,53 +91,60 @@ SCENARIOS = {
 def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     
-    # Подключаемся по HTTP интерфейсу (порт 8123 задан во flake.nix)
+    # 1. Генерация данных
     client = clickhouse_connect.get_client(host='127.0.0.1', port=8123)
     
     for name, steps in SCENARIOS.items():
         print(f"\n--- Сценарий: {name} ---")
-        table_name = f"test_{name.split('_', 1)[1]}"
+        table_name = steps["table"]
         
         client.command(f"DROP TABLE IF EXISTS {table_name}")
         client.command(steps["query"])
         client.command(steps["insert"])
         
-        # Важно для ClickHouse: заставляем СУБД слить все разрозненные куски (parts) в один большой парт
-        print(f"    Оптимизация структуры и сброс на диск...")
+        print(f"    Оптимизация структуры (слияние партов)...")
         client.command(f"OPTIMIZE TABLE {table_name} FINAL")
         
-    # Закрываем сессию клиента перед остановкой сервера
     client.close()
     
-    # Останавливаем ClickHouse-server, чтобы безопасно забрать файлы
-    print("\n[+] Останавливаем ClickHouse для фиксации файлов...")
-    subprocess.run("pkill -f clickhouse-server || true", shell=True)
-    time.sleep(2)
+    # 2. Безопасная остановка СУБД
+    print("\n[+] Синхронизируем данные на диск...")
+    subprocess.run("sync", shell=True)
     
-    print("\n[+] Сбор файлов колонок для алгоритма дедупликации...")
+    print("[+] Останавливаем ClickHouse...")
+    subprocess.run("pkill -15 -f clickhouse-server || pkill -9 -f clickhouse-server || true", shell=True)
+    time.sleep(3)
+    
+    # 3. Сбор файлов колонок
+    print("\n[+] Сбор raw-файлов для тестирования дедупликации...")
     for name, steps in SCENARIOS.items():
-        table_name = f"test_{name.split('_', 1)[1]}"
+        table_name = steps["table"]
         table_dir = os.path.join(CH_DATA_DIR, table_name)
         
-        # Находим самый свежий укрупненный кусок (директорию парта)
-        # Названия партов выглядят как all_1_1_1 или all_1_5_1
+        if not os.path.exists(table_dir):
+            print(f"    Ошибка: Директория таблицы {table_name} не найдена в {CH_DATA_DIR}")
+            continue
+            
         parts = [d for d in os.listdir(table_dir) if os.path.isdir(os.path.join(table_dir, d)) and d.startswith("all_")]
         if not parts:
             print(f"    Ошибка: Не найдены данные для {table_name}")
             continue
             
-        latest_part = sorted(parts)[-1]
+        # Находим самый свежий парт по времени изменения
+        parts.sort(key=lambda x: os.path.getmtime(os.path.join(table_dir, x)))
+        latest_part = parts[-1]
+        
         src_file = os.path.join(table_dir, latest_part, steps["target_file"])
         dest_file = os.path.join(OUTPUT_DIR, f"{name}_{steps['target_file']}.raw")
         
         if os.path.exists(src_file):
             shutil.copy(src_file, dest_file)
-            size_kb = os.path.getsize(dest_file) // 1024
-            print(f"    Сохранено: {dest_file} ({size_kb} KB)")
+            size_mb = os.path.getsize(dest_file) / (1024 * 1024)
+            print(f"    Сохранено: {dest_file} ({size_mb:.2f} MB) из парта {latest_part}")
         else:
-            print(f"    Ошибка: Файл {steps['target_file']} не найден в парте {latest_part}")
+            print(f"    Ошибка: Файл {steps['target_file']} отсутствует в {latest_part}")
             
-    # Запускаем ClickHouse обратно
+    # 4. Перезапуск СУБД
     print("\n[+] Перезапуск ClickHouse сервера...")
     subprocess.run("clickhouse-server --config-file=./ch_data/config.xml --daemon", shell=True)
     print("[+] Готово!")
