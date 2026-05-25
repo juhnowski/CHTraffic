@@ -19,6 +19,8 @@
         buildInputs = [
           pkgs.clickhouse
           pythonEnv
+          pkgs.cargo
+          pkgs.rustc
         ];
 
         shellHook = ''
@@ -81,14 +83,16 @@ EOF
 
           echo "--------------------------------------------------------"
           echo " Доступные команды ClickHouse-стенда:"
-          echo "   start-ch   - Запустить локальный ClickHouse-сервер"
-          echo "   stop-ch    - Остановить локальный ClickHouse-сервер"
-          echo "   run-bench  - Сгенерировать данные и собрать блоки"
+          echo "   start-ch    - Запустить локальный ClickHouse-сервер"
+          echo "   stop-ch     - Остановить локальный ClickHouse-сервер"
+          echo "   run-bench   - Сгенерировать данные и собрать блоки"
+          echo "   run-entropy - Вычислить энтропию"
           echo "--------------------------------------------------------"
 
           alias start-ch="clickhouse-server --config-file=\$CH_CONFIG --daemon"
           alias stop-ch="pkill -f clickhouse-server || true"
           alias run-bench="python collect_clickhouse_blocks.py"
+          alias run-entropy="cargo run --release --manifest-path=$PWD/entropy_analyzer/Cargo.toml --"
         '';
       };
     };
